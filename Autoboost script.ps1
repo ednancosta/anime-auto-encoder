@@ -18,7 +18,7 @@ param (
     # 1 = Anime (Desenhos, cores sólidas, linhas afiadas)
     # 2 = Filme (Live-Action, pessoas reais, grão de câmera)
     [ValidateSet(1, 2)]
-    [int]$MediaType = 1,
+    [int]$MediaType = 2,
 
     # Pasta raiz para busca recursiva dos vídeos (padrão: pasta atual do terminal)
     [string]$TargetDir = (Get-Location).Path,
@@ -197,12 +197,13 @@ if ($MediaType -eq 1) {
     $AppConfig.MediaPreferences.AutoExtractSignsFromFullAss = $false
 
     $AppConfig.Add("Encoder", @{
-        MovieCrf1080p = 24
-        MovieCrf4K    = 28
+        MovieCrf1080p = 28
+        MovieCrf4K    = 30
         TargetSsimu2  = 81.5
         AutoBoostArgs = @("--target-ssimu2", "81.5", "--ssimu2", "gpu")
-        FinalParams   = "--preset 4 --tune 0 --scm 0 --auto-tiling 1 --film-grain 8 --luminance-qp-bias 15 --qp-scale-compress-strength 2 --fast-decode 1"
+        FinalParams   = "--preset 4 --tune 0 --scm 0 --auto-tiling 1 --film-grain 8 --film-grain-denoise 1 --luminance-qp-bias 15 --qp-scale-compress-strength 2 --fast-decode 1"
     })
+    $AppConfig.Rules.MinFileSizeToEncode = 1500MB
     $AppConfig.Rules.Add("MinAverage", 80.0)
     $AppConfig.Rules.Add("Min5th", 65.0) # Relaxado para lidar com Motion Blur real
     $AppConfig.Rules.Add("FfvshipEvery", 1) # SSIMU2 na GPU é rápido (~15 min/filme); todos os frames deixam o p5 confiável
@@ -2010,6 +2011,33 @@ foreach ($File in $TargetFiles) {
             Write-AppLog "Arquivo menor que o limite mínimo ($([math]::Round($AppConfig.Rules.MinFileSizeToEncode / 1MB, 0)) MB). Re-encode ignorado." "INFO"
             Remove-TemporaryAssets -Context $Ctx
             continue
+        }
+
+        if ($MediaType -eq 2) {
+            $VideoBitrateKbps = 0
+            [double]$ParsedStreamBr = 0
+            if ($null -ne $VideoStream.bit_rate -and [double]::TryParse([string]$VideoStream.bit_rate, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$ParsedStreamBr) -and $ParsedStreamBr -gt 0) {
+                $VideoBitrateKbps = [math]::Round($ParsedStreamBr / 1000.0)
+            } else {
+                [double]$DurationSec = 0
+                if ($MediaData.format -and $null -ne $MediaData.format.duration -and [double]::TryParse([string]$MediaData.format.duration, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$DurationSec) -and $DurationSec -gt 0) {
+                    $VideoBitrateKbps = [math]::Round((($File.Length * 8.0) / $DurationSec) / 1000.0)
+                }
+            }
+
+            $MinVideoBitrateKbps = if ([int]$VideoStream.width -gt 1920 -or [int]$VideoStream.height -gt 1080) {
+                8000
+            } elseif ([int]$VideoStream.width -gt 1280 -or [int]$VideoStream.height -gt 720) {
+                3500
+            } else {
+                2500
+            }
+
+            if ($VideoBitrateKbps -gt 0 -and $VideoBitrateKbps -lt $MinVideoBitrateKbps) {
+                Write-AppLog "Bitrate já baixo demais para ganho >= 20% (${VideoBitrateKbps} kbps < mínimo ${MinVideoBitrateKbps} kbps). Arquivo ignorado." "WARN"
+                Remove-TemporaryAssets -Context $Ctx
+                continue
+            }
         }
 
         $ExistingEncodedPath = ConvertTo-LongPath ([System.IO.Path]::Combine($Ctx.Directory, "$($Ctx.BaseName)_Encoded.mkv"))
