@@ -1525,12 +1525,13 @@ function Invoke-VideoEncoding {
     }
 
     if ($PythonExitCode -eq 2) {
-        return "EarlyAborted"
+        $Context.EncodeOutcome = "EarlyAborted"
+        return
     }
     if ($PythonExitCode -ne 0 -or -not [System.IO.File]::Exists($Context.VideoTemp)) {
         throw "O arquivo final de vídeo (.ivf) não foi gerado ou Auto-Boost retornou erro ($PythonExitCode)."
     }
-    return "Success"
+    $Context.EncodeOutcome = "Success"
 }
 
 function Invoke-AudioProcessing {
@@ -2091,7 +2092,7 @@ foreach ($File in $TargetFiles) {
 
         # ETAPA B1: Codificação de Vídeo (.ivf)
         Write-AppLog "Encoder alvo: $SvtVersion" "INFO"
-        $EncodeOutcome = Invoke-VideoEncoding -Context $Ctx -RuntimeEncoder $RuntimeEncoder
+        Invoke-VideoEncoding -Context $Ctx -RuntimeEncoder $RuntimeEncoder
 
         $FastSsimuAvg = $null; $FastSsimuP15 = $null; $FastSsimuMin = $null; $EffectiveCrf = $null
         $FastMetricsPath = ConvertTo-LongPath ([System.IO.Path]::Combine($Ctx.WorkDir, "fast_metrics.txt"))
@@ -2111,7 +2112,7 @@ foreach ($File in $TargetFiles) {
         }
         $LogBaseTarget = if ($EffectiveCrf) { "$($RuntimeEncoder.BaseTarget) -> crf=$EffectiveCrf" } else { $RuntimeEncoder.BaseTarget }
 
-        if ($EncodeOutcome -eq "EarlyAborted") {
+        if ($Ctx.EncodeOutcome -eq "EarlyAborted") {
             $EncodeStopwatch.Stop()
             $FastIvfFile = Get-ChildItem -LiteralPath (ConvertTo-LongPath $Ctx.WorkDir) -Filter "*_fastpass.ivf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
             $FastIvfBytes = if ($FastIvfFile) { $FastIvfFile.Length } else { 0 }
