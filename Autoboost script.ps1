@@ -71,7 +71,8 @@ $AppConfig = @{
         RememberRejectedBySize     = $true # Salva em .autoboost_skip.json os arquivos reprovados na regra dos 80% para não reprocessá-los à toa
         VerifyFinalSsimu2          = $true # Executa o FFVship (SSIMULACRA2) final apenas nos arquivos que já passaram na regra de tamanho (<= 80%)
         FixTracksOnOptimizedVideos = $false
-        MinCvvdpHdr                = 9.5   # Aprovação HDR (PQ) pelo CVVDP em JOD (10 = idêntico). shortcut: valor inicial, calibrar após o 1º filme HDR
+        MinCvvdpHdr                = 9.6   # Aprovação HDR (PQ) pelo CVVDP em JOD (10 = idêntico)
+        TargetCvvdpHdr             = 9.7
         CvvdpDisplayModel          = "standard_hdr_pq"
     }
     MediaPreferences = @{
@@ -201,7 +202,7 @@ if ($MediaType -eq 1) {
         MovieCrf4K    = 30
         TargetSsimu2  = 81.5
         AutoBoostArgs = @("--target-ssimu2", "81.5", "--ssimu2", "gpu")
-        FinalParams   = "--preset 4 --tune 0 --scm 0 --auto-tiling 1 --film-grain 8 --film-grain-denoise 1 --luminance-qp-bias 15 --qp-scale-compress-strength 2 --fast-decode 1"
+        FinalParams   = "--tune 0 --scm 0 --auto-tiling 1 --film-grain 8 --film-grain-denoise 0 --luminance-qp-bias 15 --qp-scale-compress-strength 2 --fast-decode 1"
     })
     $AppConfig.Rules.MinFileSizeToEncode = 1500MB
     $AppConfig.Rules.Add("MinAverage", 80.0)
@@ -514,7 +515,7 @@ function Get-FileSkipSignature {
         [System.IO.FileInfo]$FileInfo,
         [string]$SvtVersion = ""
     )
-    $EncKey = "$MediaType|$SvtVersion|$($AppConfig.Encoder.AutoBoostArgs -join ' ')|$($AppConfig.Encoder.FinalParams)|$($AppConfig.Encoder.AnimeCrf1080p)|$($AppConfig.Encoder.AnimeCrf4K)|$($AppConfig.Encoder.MovieCrf1080p)|$($AppConfig.Encoder.MovieCrf4K)|$($AppConfig.Encoder.TargetSsimu2)|$($AppConfig.Rules.MaxTargetSizeRatio)"
+    $EncKey = "$MediaType|$SvtVersion|$($AppConfig.Encoder.AutoBoostArgs -join ' ')|$($AppConfig.Encoder.FinalParams)|$($AppConfig.Encoder.AnimeCrf1080p)|$($AppConfig.Encoder.AnimeCrf4K)|$($AppConfig.Encoder.MovieCrf1080p)|$($AppConfig.Encoder.MovieCrf4K)|$($AppConfig.Encoder.TargetSsimu2)|$($AppConfig.Rules.MaxTargetSizeRatio)|$($AppConfig.Rules.TargetCvvdpHdr)|$($AppConfig.Rules.MinCvvdpHdr)"
     return "$($FileInfo.Length)|$($FileInfo.LastWriteTimeUtc.Ticks)|$EncKey"
 }
 
@@ -865,16 +866,23 @@ function Get-RuntimeEncoderParams {
 
     $ColorFlags = $ColorProfile.CliFlags.Trim()
     $Is4K = (([int]$VideoStream.width * [int]$VideoStream.height) -gt (1920 * 1080))
+    $FinParams = $AppConfig.Encoder.FinalParams
     if ($MediaType -eq 1) {
         $BaseCrf = if ($Is4K) { $AppConfig.Encoder.AnimeCrf4K } else { $AppConfig.Encoder.AnimeCrf1080p }
         $FastStr = ("--crf $BaseCrf $ColorFlags").Trim()
     } else {
         $BaseCrf = if ($Is4K) { $AppConfig.Encoder.MovieCrf4K } else { $AppConfig.Encoder.MovieCrf1080p }
         $FastStr = ("--preset 6 --crf $BaseCrf $ColorFlags").Trim()
+        $FinalPreset = if ($Is4K) { 5 } else { 4 }
+        $FinParams = "--preset $FinalPreset $FinParams"
     }
 
-    $AbArgs     = @("--fast-params", $FastStr) + @($AppConfig.Encoder.AutoBoostArgs)
-    $FinParams  = ($AppConfig.Encoder.FinalParams + " " + $ColorFlags).Trim()
+    if ($ColorProfile.IsHdrPq) {
+        $AbArgs = @("--fast-params", $FastStr, "--cvvdp", $AppConfig.Rules.CvvdpDisplayModel, "--target-cvvdp", ([string]$AppConfig.Rules.TargetCvvdpHdr))
+    } else {
+        $AbArgs = @("--fast-params", $FastStr) + @($AppConfig.Encoder.AutoBoostArgs)
+    }
+    $FinParams  = ($FinParams + " " + $ColorFlags).Trim()
     $BaseTarget = "crf=$BaseCrf"
 
     return @{
@@ -883,6 +891,31 @@ function Get-RuntimeEncoderParams {
         BaseTarget    = $BaseTarget
         EffectiveCrf  = $null
     }
+}
+
+function Get-StreamBitrateKbps {
+    <#
+    .SYNOPSIS
+        Extrai o bitrate em kbps de uma trilha (stream.bit_rate ou tag Matroska BPS/BPS-<lang>).
+    #>
+    param ($Stream)
+
+    if ($null -eq $Stream) { return 0 }
+    [double]$ParsedBitrate = 0
+    if ($null -ne $Stream.bit_rate -and [double]::TryParse([string]$Stream.bit_rate, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$ParsedBitrate) -and $ParsedBitrate -gt 0) {
+        return [int][math]::Round($ParsedBitrate / 1000.0)
+    }
+    if ($Stream.tags) {
+        foreach ($TagKey in $Stream.tags.Keys) {
+            if ($TagKey -match "^(?i)BPS(-[A-Za-z]{2,3})?$") {
+                [double]$BpsVal = 0
+                if ([double]::TryParse([string]$Stream.tags[$TagKey], [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$BpsVal) -and $BpsVal -gt 0) {
+                    return [int][math]::Round($BpsVal / 1000.0)
+                }
+            }
+        }
+    }
+    return 0
 }
 
 function Get-AudioOptimizationPlan {
@@ -898,23 +931,7 @@ function Get-AudioOptimizationPlan {
     $Channels = 2
     if ($null -ne $AudioStream.channels) { $Channels = [int]$AudioStream.channels }
 
-    $CurrentBitrate = 0
-    [long]$ParsedBitrate = 0
-    if ($null -ne $AudioStream.bit_rate -and [long]::TryParse([string]$AudioStream.bit_rate, [ref]$ParsedBitrate) -and $ParsedBitrate -gt 0) {
-        $CurrentBitrate = [math]::Round($ParsedBitrate / 1000)
-    }
-
-    if ($CurrentBitrate -eq 0 -and $AudioStream.tags) {
-        foreach ($TagKey in $AudioStream.tags.Keys) {
-            if ($TagKey -match "^(?i)BPS(-[A-Za-z]{2,3})?$") {
-                [long]$BpsVal = 0
-                if ([long]::TryParse([string]$AudioStream.tags[$TagKey], [ref]$BpsVal) -and $BpsVal -gt 0) {
-                    $CurrentBitrate = [math]::Round($BpsVal / 1000)
-                    break
-                }
-            }
-        }
-    }
+    $CurrentBitrate = Get-StreamBitrateKbps -Stream $AudioStream
 
     $StereoTargetNum = if ($MediaType -eq 2) { 128 } else { 96 }
     $Plan = @{ Action = "Encode"; TargetBitrate = "${StereoTargetNum}k" }
@@ -1507,9 +1524,13 @@ function Invoke-VideoEncoding {
         Pop-Location
     }
 
+    if ($PythonExitCode -eq 2) {
+        return "EarlyAborted"
+    }
     if ($PythonExitCode -ne 0 -or -not [System.IO.File]::Exists($Context.VideoTemp)) {
         throw "O arquivo final de vídeo (.ivf) não foi gerado ou Auto-Boost retornou erro ($PythonExitCode)."
     }
+    return "Success"
 }
 
 function Invoke-AudioProcessing {
@@ -2014,14 +2035,17 @@ foreach ($File in $TargetFiles) {
         }
 
         if ($MediaType -eq 2) {
-            $VideoBitrateKbps = 0
-            [double]$ParsedStreamBr = 0
-            if ($null -ne $VideoStream.bit_rate -and [double]::TryParse([string]$VideoStream.bit_rate, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$ParsedStreamBr) -and $ParsedStreamBr -gt 0) {
-                $VideoBitrateKbps = [math]::Round($ParsedStreamBr / 1000.0)
-            } else {
+            $VideoBitrateKbps = Get-StreamBitrateKbps -Stream $VideoStream
+            if ($VideoBitrateKbps -eq 0) {
                 [double]$DurationSec = 0
                 if ($MediaData.format -and $null -ne $MediaData.format.duration -and [double]::TryParse([string]$MediaData.format.duration, [System.Globalization.NumberStyles]::Float, [cultureinfo]::InvariantCulture, [ref]$DurationSec) -and $DurationSec -gt 0) {
-                    $VideoBitrateKbps = [math]::Round((($File.Length * 8.0) / $DurationSec) / 1000.0)
+                    $TotalBitrateKbps = (($File.Length * 8.0) / $DurationSec) / 1000.0
+                    $AudioTotalKbps = 0
+                    foreach ($AudioS in $AudioStreams) {
+                        $AudioBr = Get-StreamBitrateKbps -Stream $AudioS
+                        $AudioTotalKbps += if ($AudioBr -gt 0) { $AudioBr } else { 192 }
+                    }
+                    $VideoBitrateKbps = [int][math]::Max(0, [math]::Round($TotalBitrateKbps - $AudioTotalKbps))
                 }
             }
 
@@ -2067,8 +2091,7 @@ foreach ($File in $TargetFiles) {
 
         # ETAPA B1: Codificação de Vídeo (.ivf)
         Write-AppLog "Encoder alvo: $SvtVersion" "INFO"
-        Invoke-VideoEncoding -Context $Ctx -RuntimeEncoder $RuntimeEncoder
-        $Ctx.VideoDone = $true
+        $EncodeOutcome = Invoke-VideoEncoding -Context $Ctx -RuntimeEncoder $RuntimeEncoder
 
         $FastSsimuAvg = $null; $FastSsimuP15 = $null; $FastSsimuMin = $null; $EffectiveCrf = $null
         $FastMetricsPath = ConvertTo-LongPath ([System.IO.Path]::Combine($Ctx.WorkDir, "fast_metrics.txt"))
@@ -2087,6 +2110,26 @@ foreach ($File in $TargetFiles) {
             }
         }
         $LogBaseTarget = if ($EffectiveCrf) { "$($RuntimeEncoder.BaseTarget) -> crf=$EffectiveCrf" } else { $RuntimeEncoder.BaseTarget }
+
+        if ($EncodeOutcome -eq "EarlyAborted") {
+            $EncodeStopwatch.Stop()
+            $FastIvfFile = Get-ChildItem -LiteralPath (ConvertTo-LongPath $Ctx.WorkDir) -Filter "*_fastpass.ivf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            $FastIvfBytes = if ($FastIvfFile) { $FastIvfFile.Length } else { 0 }
+            $FastRatio = if ($File.Length -gt 0) { $FastIvfBytes / $File.Length } else { 0 }
+            Write-AppLog "Disjuntor Fast-Pass: projeção de tamanho ultrapassou o limite de 80% antes do passe final. Abortando!" "WARN"
+            Write-EncodeMetricsLog -LogPath $AppConfig.Paths.MetricsLogFile -FileName $File.Name -Folder $File.Directory.Name `
+                -MediaMode $MediaMode -Resolution $Resolution -SourceCodec $VideoStream.codec_name `
+                -ColorProfile $ColorProfile.Summary -BaseTarget $LogBaseTarget -EncoderParams $EncoderParamsStr `
+                -Status "Rejected_EarlyFastPass" -OriginalBytes $File.Length -NewBytes $FastIvfBytes `
+                -Ratio $FastRatio -ElapsedMin $EncodeStopwatch.Elapsed.TotalMinutes `
+                -FastSsimuAvg $FastSsimuAvg -FastSsimuP15 $FastSsimuP15 -FastSsimuMin $FastSsimuMin
+            $Ctx.VideoDone = $true
+            Remove-TemporaryAssets -Context $Ctx
+            $SkipHistory[$FileKey] = $FileSignature
+            Save-SkipSizeHistory -CacheFilePath $SkipCachePath -HistoryMap $SkipHistory
+            continue
+        }
+        $Ctx.VideoDone = $true
 
         # DISJUNTOR ESTÁGIO 1 (Early Video Size Bailout)
         if ($AppConfig.Rules.EarlyVideoSizeAbort) {
